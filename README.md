@@ -65,7 +65,9 @@ Images are built and pushed automatically by [`.github/workflows/build.yml`](.gi
 
 Every pull request against `main` builds and verifies all images as a dry run, without registry login and without pushing.
 
-To add or change a PHP version, edit the `matrix.php` list in the workflow (and `LATEST_PHP` if needed). The [`Dockerfile`](Dockerfile) is parameterized via `ARG PHP_VERSION`, so no other change is required.
+Every version is built for `linux/amd64`. The newest version is also built for `linux/arm64`, under the same tags.
+
+To add or remove a PHP version, edit both lists in the workflow: `matrix.php` and `PHP_VERSIONS`. When the newest version changes, also edit two places together: `LATEST_PHP` (moves `:latest`) and the `php` value of the `arm64` entry under `matrix.include`. The [`Dockerfile`](Dockerfile) is parameterized via `ARG PHP_VERSION`, so no other change is required.
 
 ---
 
