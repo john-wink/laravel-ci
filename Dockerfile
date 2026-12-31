@@ -59,15 +59,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #
 # Produktion (vapor-base, Alpine) installiert ffmpeg als floatendes
 # `apk add ffmpeg` (aktuell 7.1); n8.1 ist die aelteste noch verfuegbare
-# BtbN-Linie >= 7.x. Versions-Bump = neues Mirror-Release anlegen und die
-# URL hier aendern — bewusst, nie automatisch.
-RUN curl -fsSL -o /tmp/ffmpeg.tar.xz \
-        https://github.com/john-wink/laravel-ci/releases/download/ffmpeg-mirror-n8.1/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz \
+# BtbN-Linie >= 7.x. Versions-Bump = neues Mirror-Release anlegen und Datei
+# samt SHA-256 je Architektur hier aendern — bewusst, nie automatisch.
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) \
+            build=ffmpeg-n8.1-latest-linux64-gpl-8.1; \
+            sha256=42464b5479c4e32608f96dbf510a935b486b35ecc6db9776d78447d3da7be114 ;; \
+        arm64) \
+            build=ffmpeg-n8.1.4-54-gc9f829d653-linuxarm64-gpl-8.1; \
+            sha256=80cf5a9ab8c51b7a6135a8fdf9ba231191c3746ef192fa25b668874149f431f0 ;; \
+        *) \
+            echo "Kein ffmpeg im Spiegel-Release fuer $(dpkg --print-architecture)" >&2; \
+            exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/ffmpeg.tar.xz \
+        "https://github.com/john-wink/laravel-ci/releases/download/ffmpeg-mirror-n8.1/${build}.tar.xz" \
+    && echo "${sha256}  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
     && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp \
-    && install -m 0755 /tmp/ffmpeg-n8.1-latest-linux64-gpl-8.1/bin/ffmpeg /usr/local/bin/ffmpeg \
-    && install -m 0755 /tmp/ffmpeg-n8.1-latest-linux64-gpl-8.1/bin/ffprobe /usr/local/bin/ffprobe \
-    && rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-n8.1-latest-linux64-gpl-8.1 \
-    && ffmpeg -version | head -1
+    && install -m 0755 "/tmp/${build}/bin/ffmpeg" /usr/local/bin/ffmpeg \
+    && install -m 0755 "/tmp/${build}/bin/ffprobe" /usr/local/bin/ffprobe \
+    && rm -rf /tmp/ffmpeg.tar.xz "/tmp/${build}" \
+    && ffmpeg -version
 
 # Laufzeitbibliotheken fuer headless Chrome.
 #
@@ -88,7 +100,7 @@ RUN curl -fsSL -o /tmp/ffmpeg.tar.xz \
 RUN install -d -m 0755 /etc/apt/keyrings \
     && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
         | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
         > /etc/apt/sources.list.d/google-chrome.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends google-chrome-stable fonts-liberation \

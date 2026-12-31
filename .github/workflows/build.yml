@@ -16,23 +16,37 @@ on:
 
 env:
   IMAGE_NAME: laravel-ci
-  # Diese Version bekommt zusätzlich den :latest-Tag
+  # Diese Version bekommt zusätzlich den :latest-Tag. Beim Wechsel auch den
+  # arm64-Eintrag unter matrix.include ändern: env ist in der Matrix nicht lesbar.
   LATEST_PHP: '8.5'
+  # Diese Versionen erwartet publish, dieselbe Liste wie matrix.php
+  PHP_VERSIONS: '8.2 8.3 8.4 8.5'
+  # 'true' nur, wenn beide Docker-Hub-Secrets gesetzt sind – sonst wird
+  # der Docker-Hub-Teil übersprungen und nur GHCR bespielt.
+  HAS_DOCKERHUB: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_KEY != '' }}
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: build (${{ matrix.php }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
+        # Dieselbe Liste wie PHP_VERSIONS
         php: ['8.2', '8.3', '8.4', '8.5']
+        arch: [amd64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          # Dieselbe Version wie LATEST_PHP
+          - php: '8.5'
+            arch: arm64
+            runner: ubuntu-24.04-arm
     env:
-      # 'true' nur, wenn beide Docker-Hub-Secrets gesetzt sind – sonst wird
-      # der Docker-Hub-Teil übersprungen und nur GHCR bespielt.
-      HAS_DOCKERHUB: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_KEY != '' }}
       # 'true' nur ausserhalb von PRs auf main – sonst wird das Image lokal
       # geladen und geprueft, aber weder angemeldet noch gepusht.
       PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
@@ -58,38 +72,45 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_KEY }}
 
-      - name: Compute tags
-        id: tags
+      - name: Compute build target
+        id: target
         env:
           DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
         run: |
           GHCR="ghcr.io/${{ github.repository_owner }}/${IMAGE_NAME}"
-          TAGS="${GHCR}:php-${{ matrix.php }}"
-          if [ "${{ matrix.php }}" = "${LATEST_PHP}" ]; then
-            TAGS="${TAGS},${GHCR}:latest"
-          fi
-          if [ "${HAS_DOCKERHUB}" = "true" ]; then
-            HUB="${DOCKER_USER}/${IMAGE_NAME}"
-            TAGS="${TAGS},${HUB}:php-${{ matrix.php }}"
-            if [ "${{ matrix.php }}" = "${LATEST_PHP}" ]; then
-              TAGS="${TAGS},${HUB}:latest"
+          if [ "${PUBLISH}" = "true" ]; then
+            NAMES="${GHCR}"
+            if [ "${HAS_DOCKERHUB}" = "true" ]; then
+              NAMES="${NAMES},${DOCKER_USER}/${IMAGE_NAME}"
             fi
+            OUTPUTS="type=image,push-by-digest=true,name-canonical=true,push=true"
+          else
+            NAMES="${GHCR}:php-${{ matrix.php }}"
+            OUTPUTS="type=docker"
           fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "Tags für PHP ${{ matrix.php }}: ${TAGS}"
+          CACHE_SCOPE="php-${{ matrix.php }}"
+          if [ "${{ matrix.arch }}" != "amd64" ]; then
+            CACHE_SCOPE="${CACHE_SCOPE}-${{ matrix.arch }}"
+          fi
+          {
+            echo "cache_scope=${CACHE_SCOPE}"
+            echo "ghcr=${GHCR}"
+            echo "names=${NAMES}"
+            echo "outputs=${OUTPUTS}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Build & push (PHP ${{ matrix.php }})
+      - name: Build without tag (PHP ${{ matrix.php }}, ${{ matrix.arch }})
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
-          push: ${{ env.PUBLISH == 'true' }}
-          load: ${{ env.PUBLISH != 'true' }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ steps.target.outputs.outputs }}
           build-args: |
             PHP_VERSION=${{ matrix.php }}
-          tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha,scope=php-${{ matrix.php }}
-          cache-to: type=gha,mode=max,scope=php-${{ matrix.php }}
+          tags: ${{ steps.target.outputs.names }}
+          cache-from: type=gha,scope=${{ steps.target.outputs.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.target.outputs.cache_scope }}
 
       # Belegt, dass das Image liefert, was die CI-Jobs brauchen. Ohne diesen Schritt
       # sind Fehler unsichtbar: `pcov.enabled=0` stand hier lange ohne installiertes
@@ -98,16 +119,30 @@ jobs:
       #
       # pcov und xdebug muessen VORHANDEN, aber AUS sein; ein Job schaltet sie selbst
       # ein. Alles andere muss geladen sein.
-      - name: Verify the image (PHP ${{ matrix.php }})
+      - name: Verify the image (PHP ${{ matrix.php }}, ${{ matrix.arch }})
+        env:
+          GHCR_IMAGE: ${{ steps.target.outputs.ghcr }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          # Die Tags sind KOMMA-separiert (siehe "Compute tags": :php-X plus
-          # optional :latest und die Docker-Hub-Varianten). `head -n1` liefert
-          # deshalb die ganze Liste, und `docker run` bricht mit
-          # "invalid reference format" (Exit 125) ab.
-          IMAGE="$(echo '${{ steps.tags.outputs.tags }}' | cut -d, -f1)"
+          if [ "${PUBLISH}" = "true" ]; then
+            IMAGE="${GHCR_IMAGE}@${DIGEST}"
+          else
+            IMAGE="${GHCR_IMAGE}:php-${{ matrix.php }}"
+          fi
           echo "Pruefe ${IMAGE}"
 
           run() { docker run --rm "${IMAGE}" "$@"; }
+
+          ARCH="$(run dpkg --print-architecture)"
+          [ "${ARCH}" = "${{ matrix.arch }}" ] \
+            || { echo "::error::Image ist fuer ${ARCH} gebaut, erwartet ist ${{ matrix.arch }}"; exit 1; }
+
+          for tool in ffmpeg ffprobe; do
+            run "${tool}" -version \
+              || { echo "::error::${tool} startet nicht"; exit 1; }
+          done
+          run sh -c 'ffmpeg -hide_banner -decoders | grep -qw hevc' \
+            || { echo "::error::ffmpeg kann kein HEVC dekodieren — die HEIC-Tests scheitern dann"; exit 1; }
 
           run php -v
           run composer --version
@@ -162,3 +197,122 @@ jobs:
           # selbst nicht, und zwar auch nicht mit --cap-add=SYS_ADMIN.
           run sh -c '/usr/local/bin/chrome-ci --headless --dump-dom about:blank > /dev/null 2>&1' \
             || { echo "::error::chrome-ci startet als root nicht — Browsershot scheitert dann mit TargetCloseError"; exit 1; }
+
+          SIZE_MB="$(( $(docker image inspect --format '{{.Size}}' "${IMAGE}") / 1000000 ))"
+          echo "PHP ${{ matrix.php }} ${{ matrix.arch }}: ${SIZE_MB} MB" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the verified digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          echo "${DIGEST}" > "${RUNNER_TEMP}/digests/${{ matrix.php }}-${{ matrix.arch }}"
+
+      - name: Hand over the verified digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.php }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # Das Merge-Tor der Zentrale verlangt einen Check mit genau diesem Namen
+  all-checks:
+    name: all checks
+    needs: build
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require success from every build
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "build: ${BUILD_RESULT}"
+          if [ "${BUILD_RESULT}" != "success" ]; then
+            echo "::error::Nicht jeder Baujob ist grün, Ergebnis: ${BUILD_RESULT}"
+            exit 1
+          fi
+
+  publish:
+    needs: build
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - name: Collect the verified digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_KEY }}
+
+      - name: Tag the verified images
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
+        run: |
+          shopt -s nullglob
+
+          REPOSITORIES=("ghcr.io/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}")
+          if [ "${HAS_DOCKERHUB}" = "true" ]; then
+            REPOSITORIES+=("${DOCKER_USER}/${IMAGE_NAME}")
+          fi
+
+          FAILED=0
+          for AMD64_FILE in digests/*-amd64; do
+            PHP="$(basename "${AMD64_FILE}" -amd64)"
+            if [[ " ${PHP_VERSIONS} " != *" ${PHP} "* ]]; then
+              echo "::error::PHP ${PHP} steht in matrix.php, aber nicht in PHP_VERSIONS"
+              FAILED=1
+            fi
+          done
+
+          for PHP in ${PHP_VERSIONS}; do
+            if [ ! -s "digests/${PHP}-amd64" ]; then
+              echo "::error::PHP ${PHP}: geprüfter amd64-Digest fehlt, die Tags dieser Version bleiben auf dem alten Stand"
+              FAILED=1
+              continue
+            fi
+
+            DIGESTS=()
+            for DIGEST_FILE in "digests/${PHP}-"*; do
+              DIGESTS+=("$(cat "${DIGEST_FILE}")")
+            done
+
+            TAGS=("php-${PHP}")
+            if [ "${PHP}" = "${LATEST_PHP}" ]; then
+              TAGS+=("latest")
+            fi
+
+            for REPOSITORY in "${REPOSITORIES[@]}"; do
+              docker buildx imagetools create \
+                "${TAGS[@]/#/--tag=${REPOSITORY}:}" \
+                "${DIGESTS[@]/#/${REPOSITORY}@}" \
+                && docker buildx imagetools inspect "${REPOSITORY}:php-${PHP}" \
+                || { echo "::error::Tag php-${PHP} wurde in einer Registry nicht gesetzt"; FAILED=1; }
+            done
+          done
+          exit "${FAILED}"
